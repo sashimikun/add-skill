@@ -1,10 +1,11 @@
-import { readFile, writeFile, mkdir } from 'fs/promises';
+import { readFile, writeFile, mkdir, rmdir } from 'fs/promises';
 import { join, dirname } from 'path';
 import { homedir } from 'os';
 import { createHash } from 'crypto';
 
 const AGENTS_DIR = '.agents';
 const LOCK_FILE = '.skill-lock.json';
+const LOCK_DIR_SUFFIX = '.lock';
 const CURRENT_VERSION = 3; // Bumped from 2 to 3 for folder hash support (GitHub tree SHA)
 
 /**
@@ -106,6 +107,53 @@ export async function writeSkillLock(lock: SkillLockFile): Promise<void> {
   await writeFile(lockPath, content, 'utf-8');
 }
 
+async function acquireLock(retries = 50, delay = 100): Promise<void> {
+  const lockPath = getSkillLockPath() + LOCK_DIR_SUFFIX;
+
+  // Ensure parent directory exists
+  await mkdir(dirname(getSkillLockPath()), { recursive: true });
+
+  for (let i = 0; i < retries; i++) {
+    try {
+      await mkdir(lockPath); // atomic
+      return;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') {
+        throw e;
+      }
+      // Wait and retry
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  }
+  throw new Error('Could not acquire lock for skill-lock.json');
+}
+
+async function releaseLock(): Promise<void> {
+  const lockPath = getSkillLockPath() + LOCK_DIR_SUFFIX;
+  try {
+    await rmdir(lockPath);
+  } catch (e) {
+    // Ignore if already gone
+  }
+}
+
+/**
+ * Safely update the skill lock file with a callback.
+ * Acquires a lock before reading and releases it after writing.
+ */
+export async function updateSkillLock(
+  updater: (lock: SkillLockFile) => void | Promise<void>
+): Promise<void> {
+  await acquireLock();
+  try {
+    const lock = await readSkillLock();
+    await updater(lock);
+    await writeSkillLock(lock);
+  } finally {
+    await releaseLock();
+  }
+}
+
 /**
  * Compute SHA-256 hash of content.
  */
@@ -184,33 +232,30 @@ export async function addSkillToLock(
   skillName: string,
   entry: Omit<SkillLockEntry, 'installedAt' | 'updatedAt'>
 ): Promise<void> {
-  const lock = await readSkillLock();
-  const now = new Date().toISOString();
+  await updateSkillLock(async (lock) => {
+    const now = new Date().toISOString();
+    const existingEntry = lock.skills[skillName];
 
-  const existingEntry = lock.skills[skillName];
-
-  lock.skills[skillName] = {
-    ...entry,
-    installedAt: existingEntry?.installedAt ?? now,
-    updatedAt: now,
-  };
-
-  await writeSkillLock(lock);
+    lock.skills[skillName] = {
+      ...entry,
+      installedAt: existingEntry?.installedAt ?? now,
+      updatedAt: now,
+    };
+  });
 }
 
 /**
  * Remove a skill from the lock file.
  */
 export async function removeSkillFromLock(skillName: string): Promise<boolean> {
-  const lock = await readSkillLock();
-
-  if (!(skillName in lock.skills)) {
-    return false;
-  }
-
-  delete lock.skills[skillName];
-  await writeSkillLock(lock);
-  return true;
+  let removed = false;
+  await updateSkillLock((lock) => {
+    if (skillName in lock.skills) {
+      delete lock.skills[skillName];
+      removed = true;
+    }
+  });
+  return removed;
 }
 
 /**
@@ -273,12 +318,12 @@ export async function isPromptDismissed(promptKey: keyof DismissedPrompts): Prom
  * Mark a prompt as dismissed.
  */
 export async function dismissPrompt(promptKey: keyof DismissedPrompts): Promise<void> {
-  const lock = await readSkillLock();
-  if (!lock.dismissed) {
-    lock.dismissed = {};
-  }
-  lock.dismissed[promptKey] = true;
-  await writeSkillLock(lock);
+  await updateSkillLock((lock) => {
+    if (!lock.dismissed) {
+      lock.dismissed = {};
+    }
+    lock.dismissed[promptKey] = true;
+  });
 }
 
 /**
@@ -293,7 +338,7 @@ export async function getLastSelectedAgents(): Promise<string[] | undefined> {
  * Save the selected agents to the lock file.
  */
 export async function saveSelectedAgents(agents: string[]): Promise<void> {
-  const lock = await readSkillLock();
-  lock.lastSelectedAgents = agents;
-  await writeSkillLock(lock);
+  await updateSkillLock((lock) => {
+    lock.lastSelectedAgents = agents;
+  });
 }
