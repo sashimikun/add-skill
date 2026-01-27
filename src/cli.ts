@@ -9,6 +9,12 @@ import { fileURLToPath } from 'url';
 import { runAdd, parseAddOptions, initTelemetry } from './add.js';
 import { runFind } from './find.js';
 import { track } from './telemetry.js';
+import {
+  readSkillLock,
+  updateSkillLock,
+  type SkillLockFile,
+  type SkillLockEntry,
+} from './skill-lock.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -197,26 +203,8 @@ Describe when this skill should be used.
 
 const AGENTS_DIR = '.agents';
 const SKILLS_SUBDIR = 'skills';
-const LOCK_FILE = '.skill-lock.json';
 const SEARCH_API_URL = 'https://skills.sh/api/skills/search';
 const CHECK_UPDATES_API_URL = 'https://add-skill.vercel.sh/check-updates';
-const CURRENT_LOCK_VERSION = 3; // Bumped from 2 to 3 for folder hash support
-
-interface SkillLockEntry {
-  source: string;
-  sourceType: string;
-  sourceUrl: string;
-  skillPath?: string;
-  /** GitHub tree SHA for the entire skill folder (v3) */
-  skillFolderHash: string;
-  installedAt: string;
-  updatedAt: string;
-}
-
-interface SkillLockFile {
-  version: number;
-  skills: Record<string, SkillLockEntry>;
-}
 
 interface CheckUpdatesRequest {
   skills: Array<{
@@ -252,38 +240,6 @@ interface MatchResult {
 
 interface SearchResponse {
   matches: Record<string, MatchResult | null>;
-}
-
-function getSkillLockPath(): string {
-  return join(homedir(), AGENTS_DIR, LOCK_FILE);
-}
-
-function readSkillLock(): SkillLockFile {
-  const lockPath = getSkillLockPath();
-  try {
-    const content = readFileSync(lockPath, 'utf-8');
-    const parsed = JSON.parse(content) as SkillLockFile;
-    if (typeof parsed.version !== 'number' || !parsed.skills) {
-      return { version: CURRENT_LOCK_VERSION, skills: {} };
-    }
-    // If old version, wipe and start fresh (backwards incompatible change)
-    // v3 adds skillFolderHash - we want fresh installs to populate it
-    if (parsed.version < CURRENT_LOCK_VERSION) {
-      return { version: CURRENT_LOCK_VERSION, skills: {} };
-    }
-    return parsed;
-  } catch {
-    return { version: CURRENT_LOCK_VERSION, skills: {} };
-  }
-}
-
-function writeSkillLock(lock: SkillLockFile): void {
-  const lockPath = getSkillLockPath();
-  const dir = join(homedir(), AGENTS_DIR);
-  if (!existsSync(dir)) {
-    mkdirSync(dir, { recursive: true });
-  }
-  writeFileSync(lockPath, JSON.stringify(lock, null, 2), 'utf-8');
 }
 
 function getInstalledSkillNames(): string[] {
@@ -380,7 +336,7 @@ async function runGenerateLock(args: string[]): Promise<void> {
   console.log();
 
   // Read existing lock file
-  const existingLock = readSkillLock();
+  const existingLock = await readSkillLock();
   const existingCount = Object.keys(existingLock.skills).length;
 
   // Filter skills not already in lock file
@@ -398,7 +354,7 @@ async function runGenerateLock(args: string[]): Promise<void> {
 
   // Build updated lock file (only exact matches)
   const now = new Date().toISOString();
-  const updatedLock: SkillLockFile = { ...existingLock };
+  const newSkills: Record<string, SkillLockEntry> = {};
   let matchedCount = 0;
   let skippedCount = 0;
 
@@ -417,7 +373,7 @@ async function runGenerateLock(args: string[]): Promise<void> {
       console.log(`  ${DIM}source: ${match.source}${RESET}`);
 
       // Note: contentHash is empty for generate-lock; check command computes from disk
-      updatedLock.skills[skillName] = {
+      newSkills[skillName] = {
         source: match.source,
         sourceType,
         sourceUrl,
@@ -443,9 +399,12 @@ async function runGenerateLock(args: string[]): Promise<void> {
   if (dryRun) {
     console.log(`${DIM}Dry run - no changes written${RESET}`);
     console.log();
-    console.log(JSON.stringify(updatedLock, null, 2));
+    const displayLock = { ...existingLock, skills: { ...existingLock.skills, ...newSkills } };
+    console.log(JSON.stringify(displayLock, null, 2));
   } else {
-    writeSkillLock(updatedLock);
+    await updateSkillLock((lock) => {
+      Object.assign(lock.skills, newSkills);
+    });
     console.log(`${TEXT}Lock file updated:${RESET} ${DIM}~/.agents/.skill-lock.json${RESET}`);
   }
 }
@@ -458,7 +417,7 @@ async function runCheck(args: string[] = []): Promise<void> {
   console.log(`${TEXT}Checking for skill updates...${RESET}`);
   console.log();
 
-  const lock = readSkillLock();
+  const lock = await readSkillLock();
   const skillNames = Object.keys(lock.skills);
 
   if (skillNames.length === 0) {
@@ -558,7 +517,7 @@ async function runUpdate(): Promise<void> {
   console.log(`${TEXT}Checking for skill updates...${RESET}`);
   console.log();
 
-  const lock = readSkillLock();
+  const lock = await readSkillLock();
   const skillNames = Object.keys(lock.skills);
 
   if (skillNames.length === 0) {
