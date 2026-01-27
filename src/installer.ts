@@ -1,4 +1,4 @@
-import { mkdir, cp, access, readdir, symlink, lstat, rm, readlink, writeFile } from 'fs/promises';
+import { mkdir, cp, access, readdir, symlink, lstat, rm, readlink, writeFile, realpath } from 'fs/promises';
 import { join, basename, normalize, resolve, sep, relative, dirname } from 'path';
 import { homedir, platform } from 'os';
 import type { Skill, AgentType, MintlifySkill, RemoteSkill } from './types.js';
@@ -246,22 +246,68 @@ const isExcluded = (name: string, isDirectory: boolean = false): boolean => {
   return false;
 };
 
-async function copyDirectory(src: string, dest: string): Promise<void> {
+async function resolveAndCopySymlink(
+  entry: { name: string; isSymbolicLink: () => boolean },
+  src: string,
+  dest: string,
+  visited: Set<string>
+): Promise<void> {
+  const srcPath = join(src, entry.name);
+  const destPath = join(dest, entry.name);
+  try {
+    const linkTarget = await readlink(srcPath);
+    const resolvedPath = resolve(src, linkTarget);
+    const stats = await lstat(resolvedPath);
+    if (stats.isDirectory()) {
+      // Symlink points to directory - recursively copy resolved content
+      if (isExcluded(entry.name, true)) return;
+      await copyDirectory(resolvedPath, destPath, visited);
+    } else {
+      // Symlink points to file - copy the resolved file
+      if (isExcluded(entry.name, false)) return;
+      await cp(srcPath, destPath, { dereference: true });
+    }
+  } catch (err: unknown) {
+    // Only skip broken symlinks (ENOENT), re-throw other errors
+    if (err && typeof err === 'object' && 'code' in err && err.code === 'ENOENT') {
+      console.warn(`Skipping broken symlink: ${srcPath}`);
+      return;
+    }
+    throw err;
+  }
+}
+
+async function copyDirectory(
+  src: string,
+  dest: string,
+  visited: Set<string> = new Set()
+): Promise<void> {
+  // Always create the destination directory to preserve structure
   await mkdir(dest, { recursive: true });
+
+  const realSrc = await realpath(src);
+  if (visited.has(realSrc)) return;
+  visited.add(realSrc);
 
   const entries = await readdir(src, { withFileTypes: true });
 
   for (const entry of entries) {
+    const srcPath = join(src, entry.name);
+    const destPath = join(dest, entry.name);
+
+    // Handle symlinks: resolve them and copy the target content
+    if (entry.isSymbolicLink()) {
+      await resolveAndCopySymlink(entry, src, dest, visited);
+      continue;
+    }
+
     const isDir = entry.isDirectory();
     if (isExcluded(entry.name, isDir)) {
       continue;
     }
 
-    const srcPath = join(src, entry.name);
-    const destPath = join(dest, entry.name);
-
     if (isDir) {
-      await copyDirectory(srcPath, destPath);
+      await copyDirectory(srcPath, destPath, visited);
     } else {
       await cp(srcPath, destPath);
     }
